@@ -1,0 +1,845 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Reusable Hardened Helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isAscii(val, maxLen) {
+      return val is string && val.size() <= maxLen && val.matches('^[ -~]*$');
+    }
+
+    function isNonEmptyAscii(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen && val.matches('^[ -~]+$');
+    }
+
+    function isCode(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen && val.matches('^[A-Z0-9_\\-]+$');
+    }
+
+    function isDateStr(val) {
+      return val is string && val.size() <= 20 && val.matches('^[0-9\\-]*$');
+    }
+
+    function isMonthStr(val) {
+      return val is string && val.size() == 7 && val.matches('^[0-9]{4}-[0-9]{2}$');
+    }
+
+    function isNum(val) {
+      return (val is int || val is float) && val >= 0;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerified() && request.auth.token.email == 'bhaskarthorat1980@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function userProfileExists() {
+      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userProfile() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isSocietyAdminOf(societyId) {
+      return isAdmin() || (
+        isVerified() && userProfileExists() &&
+        userProfile().role == 'society_admin' &&
+        userProfile().societyId == societyId
+      );
+    }
+
+    function isGovernanceOf(societyId) {
+      return isSocietyAdminOf(societyId) || (
+        isVerified() && userProfileExists() &&
+        userProfile().role in ['director', 'secretary', 'chairman'] &&
+        userProfile().societyId == societyId
+      );
+    }
+
+    function isBranchManagerOf(branchId) {
+      return isVerified() && userProfileExists() &&
+        userProfile().role == 'branch_manager' &&
+        userProfile().branchId == branchId;
+    }
+
+    function isMemberSelf(memberId) {
+      return isVerified() && userProfileExists() &&
+        userProfile().role == 'member' &&
+        userProfile().memberId == memberId;
+    }
+
+    function isValidLoanRules(rules) {
+      return rules is map
+        && rules.keys().hasOnly(['maxGuarantorCount', 'requiredGuarantors', 'maxDeductionPct', 'minMembershipMonths', 'minRemainingServiceMonths', 'shareLinkingPct', 'salaryMultiplier']);
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUser(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'societyId', 'branchId', 'memberId', 'customerId', 'preferredLanguage', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && isNonEmptyAscii(data.email, 160)
+        && isNonEmptyAscii(data.displayName, 120)
+        && data.role in ['super_admin', 'society_admin', 'branch_manager', 'director', 'secretary', 'chairman', 'member']
+        && (!('societyId' in data) || isAscii(data.societyId, 128))
+        && (!('branchId' in data) || isAscii(data.branchId, 128))
+        && (!('memberId' in data) || isAscii(data.memberId, 128))
+        && (!('customerId' in data) || isAscii(data.customerId, 64))
+        && (!('preferredLanguage' in data) || data.preferredLanguage in ['en', 'mr', 'hi'])
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRoleAssignment(data) {
+      return data.keys().hasAll(['email', 'displayName', 'role', 'societyId', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['email', 'displayName', 'role', 'societyId', 'branchId', 'memberId', 'customerId', 'ownerId', 'createdAt', 'updatedAt'])
+        && isNonEmptyAscii(data.email, 160)
+        && isNonEmptyAscii(data.displayName, 120)
+        && data.role in ['society_admin', 'branch_manager', 'director', 'secretary', 'chairman', 'member']
+        && isValidId(data.societyId)
+        && (!('branchId' in data) || isAscii(data.branchId, 128))
+        && (!('memberId' in data) || isAscii(data.memberId, 128))
+        && (!('customerId' in data) || isAscii(data.customerId, 64))
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSociety(data) {
+      return data.keys().hasAll(['code', 'name', 'city', 'state', 'defaultSubscriptionAmount', 'dividendRate', 'status', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['code', 'name', 'registrationNo', 'city', 'state', 'phone', 'email', 'headOfficeEmail', 'defaultSubscriptionAmount', 'dividendRate', 'savingsInterestRate', 'memberSeq', 'shareGlCode', 'savingsGlCode', 'loanRules', 'status', 'ownerId', 'createdAt', 'updatedAt'])
+        && isCode(data.code, 24)
+        && isNonEmptyAscii(data.name, 160)
+        && (!('registrationNo' in data) || isAscii(data.registrationNo, 80))
+        && isNonEmptyAscii(data.city, 80)
+        && isNonEmptyAscii(data.state, 80)
+        && (!('phone' in data) || isAscii(data.phone, 24))
+        && (!('email' in data) || isAscii(data.email, 160))
+        && (!('headOfficeEmail' in data) || isAscii(data.headOfficeEmail, 160))
+        && isNum(data.defaultSubscriptionAmount)
+        && isNum(data.dividendRate)
+        && (!('savingsInterestRate' in data) || isNum(data.savingsInterestRate))
+        && (!('memberSeq' in data) || isNum(data.memberSeq))
+        && (!('shareGlCode' in data) || isNum(data.shareGlCode))
+        && (!('savingsGlCode' in data) || isNum(data.savingsGlCode))
+        && (!('loanRules' in data) || isValidLoanRules(data.loanRules))
+        && data.status in ['active', 'inactive']
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBranch(data) {
+      return data.keys().hasAll(['societyId', 'code', 'name', 'city', 'status', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['societyId', 'code', 'name', 'city', 'payrollOfficerName', 'payrollEmail', 'managerEmail', 'phone', 'status', 'ownerId', 'createdAt', 'updatedAt'])
+        && isValidId(data.societyId)
+        && isCode(data.code, 24)
+        && isNonEmptyAscii(data.name, 140)
+        && isNonEmptyAscii(data.city, 80)
+        && (!('payrollOfficerName' in data) || isAscii(data.payrollOfficerName, 120))
+        && (!('payrollEmail' in data) || isAscii(data.payrollEmail, 160))
+        && (!('managerEmail' in data) || isAscii(data.managerEmail, 160))
+        && (!('phone' in data) || isAscii(data.phone, 24))
+        && data.status in ['active', 'inactive']
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidScheme(data) {
+      return data.keys().hasAll(['societyId', 'code', 'name', 'schemeType', 'interestRate', 'tenureMonths', 'minAmount', 'maxAmount', 'calculationMethod', 'penaltyRate', 'status', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['societyId', 'code', 'glCode', 'nextSeq', 'name', 'schemeType', 'interestRate', 'prematureInterestRate', 'minLockInMonths', 'tenureMonths', 'minAmount', 'maxAmount', 'calculationMethod', 'penaltyRate', 'status', 'ownerId', 'createdAt', 'updatedAt'])
+        && isValidId(data.societyId)
+        && isCode(data.code, 24)
+        && (!('glCode' in data) || isNum(data.glCode))
+        && (!('nextSeq' in data) || isNum(data.nextSeq))
+        && isNonEmptyAscii(data.name, 140)
+        && data.schemeType in ['loan', 'rd', 'fd', 'share', 'savings']
+        && isNum(data.interestRate)
+        && (!('prematureInterestRate' in data) || isNum(data.prematureInterestRate))
+        && (!('minLockInMonths' in data) || isNum(data.minLockInMonths))
+        && isNum(data.tenureMonths)
+        && isNum(data.minAmount)
+        && isNum(data.maxAmount)
+        && data.calculationMethod in ['reducing', 'flat', 'compound_quarterly', 'simple']
+        && isNum(data.penaltyRate)
+        && data.status in ['active', 'inactive']
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMember(data) {
+      return data.keys().hasAll(['societyId', 'branchId', 'customerId', 'empCode', 'fullName', 'joiningDate', 'monthlySalary', 'monthlySubscription', 'shareBalance', 'status', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['societyId', 'branchId', 'customerId', 'shareAccountNo', 'savingsAccountNo', 'empCode', 'fullName', 'dob', 'gender', 'address', 'designation', 'department', 'phone', 'email', 'joiningDate', 'retirementDate', 'monthlySalary', 'otherDeductions', 'monthlySubscription', 'shareBalance', 'savingsBalance', 'aadhaarLast4', 'panNumber', 'aadhaarVerified', 'panVerified', 'nomineeName', 'nomineeRelation', 'nomineeDob', 'nomineeAadhaarLast4', 'nomineeAadhaarVerified', 'bankAccountNo', 'bankIfsc', 'status', 'ownerId', 'createdAt', 'updatedAt'])
+        && isValidId(data.societyId)
+        && isValidId(data.branchId)
+        && isCode(data.customerId, 40)
+        && (!('shareAccountNo' in data) || isAscii(data.shareAccountNo, 40))
+        && (!('savingsAccountNo' in data) || isAscii(data.savingsAccountNo, 40))
+        && isNonEmptyAscii(data.empCode, 40)
+        && isNonEmptyAscii(data.fullName, 140)
+        && (!('dob' in data) || isDateStr(data.dob))
+        && (!('gender' in data) || isAscii(data.gender, 20))
+        && (!('address' in data) || isAscii(data.address, 260))
+        && (!('designation' in data) || isAscii(data.designation, 100))
+        && (!('department' in data) || isAscii(data.department, 100))
+        && (!('phone' in data) || isAscii(data.phone, 24))
+        && (!('email' in data) || isAscii(data.email, 160))
+        && isDateStr(data.joiningDate)
+        && (!('retirementDate' in data) || isDateStr(data.retirementDate))
+        && isNum(data.monthlySalary)
+        && (!('otherDeductions' in data) || isNum(data.otherDeductions))
+        && isNum(data.monthlySubscription)
+        && isNum(data.shareBalance)
+        && (!('savingsBalance' in data) || isNum(data.savingsBalance))
+        && (!('aadhaarLast4' in data) || isAscii(data.aadhaarLast4, 16))
+        && (!('panNumber' in data) || isAscii(data.panNumber, 20))
+        && (!('aadhaarVerified' in data) || data.aadhaarVerified is bool)
+        && (!('panVerified' in data) || data.panVerified is bool)
+        && (!('nomineeName' in data) || isAscii(data.nomineeName, 120))
+        && (!('nomineeRelation' in data) || isAscii(data.nomineeRelation, 60))
+        && (!('nomineeDob' in data) || isDateStr(data.nomineeDob))
+        && (!('nomineeAadhaarLast4' in data) || isAscii(data.nomineeAadhaarLast4, 16))
+        && (!('nomineeAadhaarVerified' in data) || data.nomineeAadhaarVerified is bool)
+        && (!('bankAccountNo' in data) || isAscii(data.bankAccountNo, 40))
+        && (!('bankIfsc' in data) || isAscii(data.bankIfsc, 20))
+        && data.status in ['active', 'inactive', 'retired']
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDeposit(data) {
+      return data.keys().hasAll(['societyId', 'branchId', 'memberId', 'customerId', 'memberName', 'accountNo', 'schemeId', 'schemeName', 'depositType', 'principalAmount', 'monthlyInstallment', 'interestRate', 'tenureMonths', 'startDate', 'maturityDate', 'maturityAmount', 'balance', 'accruedInterest', 'status', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['societyId', 'branchId', 'memberId', 'customerId', 'memberName', 'accountNo', 'glCode', 'seqNo', 'schemeId', 'schemeName', 'depositType', 'principalAmount', 'monthlyInstallment', 'interestRate', 'prematureInterestRate', 'minLockInMonths', 'tenureMonths', 'startDate', 'maturityDate', 'maturityAmount', 'balance', 'accruedInterest', 'lastPostedDate', 'status', 'ownerId', 'createdAt', 'updatedAt'])
+        && isValidId(data.societyId)
+        && isValidId(data.branchId)
+        && isValidId(data.memberId)
+        && isCode(data.customerId, 40)
+        && isNonEmptyAscii(data.memberName, 140)
+        && isCode(data.accountNo, 40)
+        && (!('glCode' in data) || isNum(data.glCode))
+        && (!('seqNo' in data) || isNum(data.seqNo))
+        && isValidId(data.schemeId)
+        && isNonEmptyAscii(data.schemeName, 140)
+        && data.depositType in ['fd', 'rd']
+        && isNum(data.principalAmount)
+        && isNum(data.monthlyInstallment)
+        && isNum(data.interestRate)
+        && (!('prematureInterestRate' in data) || isNum(data.prematureInterestRate))
+        && (!('minLockInMonths' in data) || isNum(data.minLockInMonths))
+        && isNum(data.tenureMonths)
+        && isDateStr(data.startDate)
+        && isDateStr(data.maturityDate)
+        && isNum(data.maturityAmount)
+        && isNum(data.balance)
+        && isNum(data.accruedInterest)
+        && (!('lastPostedDate' in data) || isDateStr(data.lastPostedDate))
+        && data.status in ['active', 'matured', 'closed']
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLoan(data) {
+      return data.keys().hasAll(['societyId', 'branchId', 'memberId', 'customerId', 'memberName', 'loanNo', 'schemeId', 'schemeName', 'sanctionedAmount', 'outstandingPrincipal', 'interestRate', 'calculationMethod', 'tenureMonths', 'emiAmount', 'monthlyPrincipal', 'monthlyInterest', 'disbursementDate', 'lastInterestDate', 'accruedInterest', 'status', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['societyId', 'branchId', 'memberId', 'customerId', 'memberName', 'loanNo', 'glCode', 'seqNo', 'schemeId', 'schemeName', 'sanctionedAmount', 'outstandingPrincipal', 'interestRate', 'calculationMethod', 'tenureMonths', 'emiAmount', 'monthlyPrincipal', 'monthlyInterest', 'disbursementDate', 'lastInterestDate', 'accruedInterest', 'guarantor1MemberId', 'guarantor1Name', 'guarantor2MemberId', 'guarantor2Name', 'meetingDate', 'resolutionNo', 'status', 'ownerId', 'createdAt', 'updatedAt'])
+        && isValidId(data.societyId)
+        && isValidId(data.branchId)
+        && isValidId(data.memberId)
+        && isCode(data.customerId, 40)
+        && isNonEmptyAscii(data.memberName, 140)
+        && isCode(data.loanNo, 40)
+        && (!('glCode' in data) || isNum(data.glCode))
+        && (!('seqNo' in data) || isNum(data.seqNo))
+        && isValidId(data.schemeId)
+        && isNonEmptyAscii(data.schemeName, 140)
+        && isNum(data.sanctionedAmount)
+        && isNum(data.outstandingPrincipal)
+        && isNum(data.interestRate)
+        && data.calculationMethod in ['reducing', 'flat']
+        && isNum(data.tenureMonths)
+        && isNum(data.emiAmount)
+        && isNum(data.monthlyPrincipal)
+        && isNum(data.monthlyInterest)
+        && isDateStr(data.disbursementDate)
+        && isDateStr(data.lastInterestDate)
+        && isNum(data.accruedInterest)
+        && (!('guarantor1MemberId' in data) || isAscii(data.guarantor1MemberId, 128))
+        && (!('guarantor1Name' in data) || isAscii(data.guarantor1Name, 120))
+        && (!('guarantor2MemberId' in data) || isAscii(data.guarantor2MemberId, 128))
+        && (!('guarantor2Name' in data) || isAscii(data.guarantor2Name, 120))
+        && (!('meetingDate' in data) || isDateStr(data.meetingDate))
+        && (!('resolutionNo' in data) || isAscii(data.resolutionNo, 80))
+        && data.status in ['active', 'closed', 'overdue']
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLoanApplication(data) {
+      return data.keys().hasAll(['societyId', 'branchId', 'memberId', 'customerId', 'memberName', 'schemeId', 'schemeName', 'glCode', 'requestedAmount', 'tenureMonths', 'estimatedEmi', 'interestRate', 'calculationMethod', 'purpose', 'requestDate', 'status', 'guarantor1Id', 'guarantor1Name', 'guarantor1CustomerId', 'guarantor1Status', 'guarantor2Id', 'guarantor2Name', 'guarantor2CustomerId', 'guarantor2Status', 'directorStatus', 'secretaryStatus', 'chairmanStatus', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['societyId', 'branchId', 'memberId', 'customerId', 'memberName', 'schemeId', 'schemeName', 'glCode', 'requestedAmount', 'tenureMonths', 'estimatedEmi', 'interestRate', 'calculationMethod', 'purpose', 'requestDate', 'status', 'guarantor1Id', 'guarantor1Name', 'guarantor1CustomerId', 'guarantor1Status', 'guarantor2Id', 'guarantor2Name', 'guarantor2CustomerId', 'guarantor2Status', 'directorStatus', 'directorNote', 'directorBy', 'secretaryStatus', 'secretaryNote', 'secretaryBy', 'meetingDate', 'resolutionNo', 'chairmanStatus', 'chairmanNote', 'chairmanBy', 'disbursedLoanNo', 'ownerId', 'createdAt', 'updatedAt'])
+        && isValidId(data.societyId)
+        && isValidId(data.branchId)
+        && isValidId(data.memberId)
+        && isCode(data.customerId, 40)
+        && isNonEmptyAscii(data.memberName, 140)
+        && isValidId(data.schemeId)
+        && isNonEmptyAscii(data.schemeName, 140)
+        && isNum(data.glCode)
+        && isNum(data.requestedAmount)
+        && isNum(data.tenureMonths)
+        && isNum(data.estimatedEmi)
+        && isNum(data.interestRate)
+        && data.calculationMethod in ['reducing', 'flat']
+        && isAscii(data.purpose, 240)
+        && isDateStr(data.requestDate)
+        && data.status in ['pending_guarantors', 'pending_director', 'pending_secretary', 'pending_chairman', 'approved_disbursed', 'rejected']
+        && isAscii(data.guarantor1Id, 128)
+        && isAscii(data.guarantor1Name, 120)
+        && isAscii(data.guarantor1CustomerId, 40)
+        && data.guarantor1Status in ['pending', 'approved', 'rejected']
+        && isAscii(data.guarantor2Id, 128)
+        && isAscii(data.guarantor2Name, 120)
+        && isAscii(data.guarantor2CustomerId, 40)
+        && data.guarantor2Status in ['pending', 'approved', 'rejected']
+        && data.directorStatus in ['pending', 'approved', 'rejected']
+        && data.secretaryStatus in ['pending', 'approved', 'rejected']
+        && data.chairmanStatus in ['pending', 'approved', 'rejected']
+        && (!('directorNote' in data) || isAscii(data.directorNote, 240))
+        && (!('directorBy' in data) || isAscii(data.directorBy, 120))
+        && (!('secretaryNote' in data) || isAscii(data.secretaryNote, 240))
+        && (!('secretaryBy' in data) || isAscii(data.secretaryBy, 120))
+        && (!('meetingDate' in data) || isDateStr(data.meetingDate))
+        && (!('resolutionNo' in data) || isAscii(data.resolutionNo, 80))
+        && (!('chairmanNote' in data) || isAscii(data.chairmanNote, 240))
+        && (!('chairmanBy' in data) || isAscii(data.chairmanBy, 120))
+        && (!('disbursedLoanNo' in data) || isAscii(data.disbursedLoanNo, 40))
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWithdrawalRequest(data) {
+      return data.keys().hasAll(['societyId', 'branchId', 'memberId', 'customerId', 'memberName', 'depositId', 'accountNo', 'depositType', 'requestDate', 'elapsedDays', 'isPremature', 'principalBalance', 'appliedInterestRate', 'calculatedInterest', 'penaltyDeduction', 'netPayable', 'status', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['societyId', 'branchId', 'memberId', 'customerId', 'memberName', 'depositId', 'accountNo', 'depositType', 'requestDate', 'elapsedDays', 'isPremature', 'principalBalance', 'appliedInterestRate', 'calculatedInterest', 'penaltyDeduction', 'netPayable', 'reason', 'status', 'processedDate', 'processedBy', 'ownerId', 'createdAt', 'updatedAt'])
+        && isValidId(data.societyId)
+        && isValidId(data.branchId)
+        && isValidId(data.memberId)
+        && isCode(data.customerId, 40)
+        && isNonEmptyAscii(data.memberName, 140)
+        && isValidId(data.depositId)
+        && isCode(data.accountNo, 40)
+        && data.depositType in ['fd', 'rd']
+        && isDateStr(data.requestDate)
+        && isNum(data.elapsedDays)
+        && data.isPremature is bool
+        && isNum(data.principalBalance)
+        && isNum(data.appliedInterestRate)
+        && isNum(data.calculatedInterest)
+        && isNum(data.penaltyDeduction)
+        && isNum(data.netPayable)
+        && (!('reason' in data) || isAscii(data.reason, 240))
+        && data.status in ['pending', 'approved', 'rejected']
+        && (!('processedDate' in data) || isDateStr(data.processedDate))
+        && (!('processedBy' in data) || isAscii(data.processedBy, 120))
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll(['societyId', 'branchId', 'memberId', 'customerId', 'title', 'message', 'category', 'txnDate', 'isRead', 'ownerId', 'createdAt'])
+        && data.keys().hasOnly(['societyId', 'branchId', 'memberId', 'customerId', 'title', 'message', 'category', 'amount', 'txnDate', 'isRead', 'ownerId', 'createdAt'])
+        && isValidId(data.societyId)
+        && isValidId(data.branchId)
+        && isValidId(data.memberId)
+        && isCode(data.customerId, 40)
+        && isNonEmptyAscii(data.title, 120)
+        && isNonEmptyAscii(data.message, 320)
+        && data.category in ['transaction', 'loan_workflow', 'withdrawal', 'system']
+        && (!('amount' in data) || isNum(data.amount))
+        && isDateStr(data.txnDate)
+        && data.isRead is bool
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidRecoverySheet(data) {
+      return data.keys().hasAll(['societyId', 'branchId', 'branchName', 'sheetNo', 'recoveryMonth', 'demandDate', 'totalDemand', 'totalAdjusted', 'totalPosted', 'memberCount', 'status', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['societyId', 'branchId', 'branchName', 'sheetNo', 'recoveryMonth', 'demandDate', 'postingDate', 'totalDemand', 'totalAdjusted', 'totalPosted', 'memberCount', 'remittanceRef', 'paymentMode', 'remarks', 'status', 'ownerId', 'createdAt', 'updatedAt'])
+        && isValidId(data.societyId)
+        && isValidId(data.branchId)
+        && isNonEmptyAscii(data.branchName, 140)
+        && isCode(data.sheetNo, 40)
+        && isMonthStr(data.recoveryMonth)
+        && isDateStr(data.demandDate)
+        && (!('postingDate' in data) || isDateStr(data.postingDate))
+        && isNum(data.totalDemand)
+        && isNum(data.totalAdjusted)
+        && isNum(data.totalPosted)
+        && isNum(data.memberCount)
+        && (!('remittanceRef' in data) || isAscii(data.remittanceRef, 80))
+        && (!('paymentMode' in data) || data.paymentMode in ['bank_transfer', 'cheque', 'neft_rtgs', 'cash', ''])
+        && (!('remarks' in data) || isAscii(data.remarks, 300))
+        && data.status in ['draft', 'sent_to_branch', 'submitted_by_branch', 'posted']
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRecoveryItem(data) {
+      return data.keys().hasAll(['sheetId', 'societyId', 'branchId', 'memberId', 'customerId', 'memberName', 'empCode', 'demandSubscription', 'demandRd', 'demandLoanPrincipal', 'demandLoanInterest', 'demandOther', 'demandTotal', 'actualSubscription', 'actualRd', 'actualLoanPrincipal', 'actualLoanInterest', 'actualOther', 'actualTotal', 'isEdited', 'itemStatus', 'ownerId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['sheetId', 'societyId', 'branchId', 'memberId', 'customerId', 'memberName', 'empCode', 'demandSubscription', 'demandRd', 'demandLoanPrincipal', 'demandLoanInterest', 'demandOther', 'demandTotal', 'actualSubscription', 'actualRd', 'actualLoanPrincipal', 'actualLoanInterest', 'actualOther', 'actualTotal', 'loanId', 'rdDepositId', 'calculatedInterestForPosting', 'daysSinceLastInterest', 'isEdited', 'remark', 'itemStatus', 'ownerId', 'createdAt', 'updatedAt'])
+        && isValidId(data.sheetId)
+        && isValidId(data.societyId)
+        && isValidId(data.branchId)
+        && isValidId(data.memberId)
+        && isCode(data.customerId, 40)
+        && isNonEmptyAscii(data.memberName, 140)
+        && isNonEmptyAscii(data.empCode, 40)
+        && isNum(data.demandSubscription)
+        && isNum(data.demandRd)
+        && isNum(data.demandLoanPrincipal)
+        && isNum(data.demandLoanInterest)
+        && isNum(data.demandOther)
+        && isNum(data.demandTotal)
+        && isNum(data.actualSubscription)
+        && isNum(data.actualRd)
+        && isNum(data.actualLoanPrincipal)
+        && isNum(data.actualLoanInterest)
+        && isNum(data.actualOther)
+        && isNum(data.actualTotal)
+        && (!('loanId' in data) || isAscii(data.loanId, 128))
+        && (!('rdDepositId' in data) || isAscii(data.rdDepositId, 128))
+        && (!('calculatedInterestForPosting' in data) || isNum(data.calculatedInterestForPosting))
+        && (!('daysSinceLastInterest' in data) || isNum(data.daysSinceLastInterest))
+        && data.isEdited is bool
+        && (!('remark' in data) || isAscii(data.remark, 200))
+        && data.itemStatus in ['pending', 'adjusted', 'posted']
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTransaction(data) {
+      return data.keys().hasAll(['societyId', 'branchId', 'memberId', 'customerId', 'memberName', 'txnType', 'direction', 'amount', 'postingDate', 'description', 'balanceAfter', 'ownerId', 'createdAt'])
+        && data.keys().hasOnly(['societyId', 'branchId', 'memberId', 'customerId', 'memberName', 'accountRef', 'sheetId', 'txnType', 'direction', 'amount', 'principalPortion', 'interestPortion', 'postingDate', 'effectiveMonth', 'description', 'balanceAfter', 'ownerId', 'createdAt'])
+        && isValidId(data.societyId)
+        && isValidId(data.branchId)
+        && isValidId(data.memberId)
+        && isCode(data.customerId, 40)
+        && isNonEmptyAscii(data.memberName, 140)
+        && (!('accountRef' in data) || isAscii(data.accountRef, 80))
+        && (!('sheetId' in data) || isAscii(data.sheetId, 128))
+        && data.txnType in ['savings_deposit', 'savings_withdrawal', 'subscription', 'rd_installment', 'fd_opening', 'fd_withdrawal', 'rd_withdrawal', 'loan_disbursement', 'loan_principal', 'loan_interest', 'other_fee', 'withdrawal']
+        && data.direction in ['credit', 'debit']
+        && isNum(data.amount)
+        && (!('principalPortion' in data) || isNum(data.principalPortion))
+        && (!('interestPortion' in data) || isNum(data.interestPortion))
+        && isDateStr(data.postingDate)
+        && (!('effectiveMonth' in data) || isAscii(data.effectiveMonth, 10))
+        && isNonEmptyAscii(data.description, 240)
+        && isNum(data.balanceAfter)
+        && isValidId(data.ownerId)
+        && data.createdAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    match /admins/{adminId} {
+      allow get: if isValidId(adminId) && (isAdmin() || (isSignedIn() && request.auth.uid == adminId));
+      allow list: if isAdmin();
+      allow create, update, delete: if isBootstrappedAdmin();
+    }
+
+    match /users/{uid} {
+      allow get: if isValidId(uid) && (isAdmin() || (isSignedIn() && request.auth.uid == uid));
+      allow list: if isAdmin();
+      allow create: if isVerified() && isValidId(uid) && isValidUser(incoming())
+        && request.auth.uid == uid
+        && incoming().uid == uid
+        && incoming().email == request.auth.token.email
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          (isBootstrappedAdmin() && incoming().role == 'super_admin') ||
+          (!isBootstrappedAdmin() && incoming().role == 'member' && !('societyId' in incoming()))
+        );
+      allow update: if isVerified() && isValidId(uid) && isValidUser(incoming())
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'societyId', 'branchId', 'memberId', 'customerId', 'displayName', 'preferredLanguage', 'updatedAt'])) ||
+          (request.auth.uid == uid && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'preferredLanguage', 'updatedAt']))
+        );
+      allow delete: if isValidId(uid) && isAdmin();
+    }
+
+    match /role_assignments/{assignId} {
+      allow get: if isValidId(assignId) && (isAdmin() || (isVerified() && existing().email == request.auth.token.email));
+      allow list: if isAdmin() || (isVerified() && resource.data.email == request.auth.token.email);
+      allow create: if isVerified() && isValidId(assignId) && isValidRoleAssignment(incoming())
+        && isAdmin()
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(assignId) && isValidRoleAssignment(incoming())
+        && isAdmin()
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'role', 'societyId', 'branchId', 'memberId', 'customerId', 'updatedAt']);
+      allow delete: if isValidId(assignId) && isAdmin();
+    }
+
+    match /societies/{societyId} {
+      allow get: if isValidId(societyId) && (
+        isSocietyAdminOf(societyId) ||
+        (isVerified() && userProfileExists() && userProfile().societyId == societyId)
+      );
+      allow list: if isAdmin() || (isVerified() && resource.data.ownerId == request.auth.uid);
+      allow create: if isVerified() && isValidId(societyId) && isValidSociety(incoming())
+        && isAdmin()
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(societyId) && isValidSociety(incoming())
+        && isSocietyAdminOf(societyId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'name', 'registrationNo', 'city', 'state', 'phone', 'email', 'headOfficeEmail', 'defaultSubscriptionAmount', 'dividendRate', 'savingsInterestRate', 'memberSeq', 'shareGlCode', 'savingsGlCode', 'loanRules', 'status', 'updatedAt']);
+      allow delete: if isValidId(societyId) && isAdmin();
+    }
+
+    match /branches/{branchId} {
+      allow get: if isValidId(branchId) && (
+        isAdmin() ||
+        isSocietyAdminOf(existing().societyId) ||
+        isBranchManagerOf(branchId) ||
+        (isVerified() && userProfileExists() && userProfile().societyId == existing().societyId)
+      );
+      allow list: if isAdmin() || (isVerified() && userProfileExists() && resource.data.societyId == userProfile().societyId);
+      allow create: if isVerified() && isValidId(branchId) && isValidBranch(incoming())
+        && isSocietyAdminOf(incoming().societyId)
+        && existsAfter(/databases/$(database)/documents/societies/$(incoming().societyId))
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(branchId) && isValidBranch(incoming())
+        && isSocietyAdminOf(existing().societyId)
+        && incoming().societyId == existing().societyId
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'name', 'city', 'payrollOfficerName', 'payrollEmail', 'managerEmail', 'phone', 'status', 'updatedAt']);
+      allow delete: if isValidId(branchId) && isSocietyAdminOf(existing().societyId);
+    }
+
+    match /schemes/{schemeId} {
+      allow get: if isValidId(schemeId) && (
+        isAdmin() ||
+        (isVerified() && userProfileExists() && userProfile().societyId == existing().societyId)
+      );
+      allow list: if isAdmin() || (isVerified() && userProfileExists() && resource.data.societyId == userProfile().societyId);
+      allow create: if isVerified() && isValidId(schemeId) && isValidScheme(incoming())
+        && isSocietyAdminOf(incoming().societyId)
+        && existsAfter(/databases/$(database)/documents/societies/$(incoming().societyId))
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(schemeId) && isValidScheme(incoming())
+        && isGovernanceOf(existing().societyId)
+        && incoming().societyId == existing().societyId
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'glCode', 'nextSeq', 'name', 'schemeType', 'interestRate', 'prematureInterestRate', 'minLockInMonths', 'tenureMonths', 'minAmount', 'maxAmount', 'calculationMethod', 'penaltyRate', 'status', 'updatedAt']);
+      allow delete: if isValidId(schemeId) && isSocietyAdminOf(existing().societyId);
+    }
+
+    match /members/{memberId} {
+      allow get: if isValidId(memberId) && (
+        isAdmin() ||
+        isGovernanceOf(existing().societyId) ||
+        isBranchManagerOf(existing().branchId) ||
+        isMemberSelf(memberId)
+      );
+      allow list: if isAdmin()
+        || (isVerified() && userProfileExists() && userProfile().role in ['society_admin', 'director', 'secretary', 'chairman'] && resource.data.societyId == userProfile().societyId)
+        || (isVerified() && userProfileExists() && userProfile().role == 'branch_manager' && resource.data.branchId == userProfile().branchId)
+        || (isVerified() && userProfileExists() && userProfile().role == 'member' && resource.data.customerId == userProfile().customerId);
+      allow create: if isVerified() && isValidId(memberId) && isValidMember(incoming())
+        && isSocietyAdminOf(incoming().societyId)
+        && existsAfter(/databases/$(database)/documents/societies/$(incoming().societyId))
+        && existsAfter(/databases/$(database)/documents/branches/$(incoming().branchId))
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(memberId) && isValidMember(incoming())
+        && isSocietyAdminOf(existing().societyId)
+        && incoming().societyId == existing().societyId
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['branchId', 'empCode', 'fullName', 'dob', 'gender', 'address', 'designation', 'department', 'phone', 'email', 'joiningDate', 'retirementDate', 'monthlySalary', 'otherDeductions', 'monthlySubscription', 'shareBalance', 'savingsBalance', 'aadhaarLast4', 'panNumber', 'aadhaarVerified', 'panVerified', 'nomineeName', 'nomineeRelation', 'nomineeDob', 'nomineeAadhaarLast4', 'nomineeAadhaarVerified', 'bankAccountNo', 'bankIfsc', 'status', 'updatedAt']);
+      allow delete: if isValidId(memberId) && isAdmin();
+    }
+
+    match /deposits/{depositId} {
+      allow get: if isValidId(depositId) && (
+        isAdmin() ||
+        isGovernanceOf(existing().societyId) ||
+        isBranchManagerOf(existing().branchId) ||
+        isMemberSelf(existing().memberId)
+      );
+      allow list: if isAdmin()
+        || (isVerified() && userProfileExists() && userProfile().role in ['society_admin', 'director', 'secretary', 'chairman'] && resource.data.societyId == userProfile().societyId)
+        || (isVerified() && userProfileExists() && userProfile().role == 'branch_manager' && resource.data.branchId == userProfile().branchId)
+        || (isVerified() && userProfileExists() && userProfile().role == 'member' && resource.data.memberId == userProfile().memberId);
+      allow create: if isVerified() && isValidId(depositId) && isValidDeposit(incoming())
+        && isSocietyAdminOf(incoming().societyId)
+        && existsAfter(/databases/$(database)/documents/members/$(incoming().memberId))
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(depositId) && isValidDeposit(incoming())
+        && isGovernanceOf(existing().societyId)
+        && incoming().societyId == existing().societyId
+        && incoming().memberId == existing().memberId
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['balance', 'accruedInterest', 'lastPostedDate', 'status', 'updatedAt']);
+      allow delete: if isValidId(depositId) && isAdmin();
+    }
+
+    match /loans/{loanId} {
+      allow get: if isValidId(loanId) && (
+        isAdmin() ||
+        isGovernanceOf(existing().societyId) ||
+        isBranchManagerOf(existing().branchId) ||
+        isMemberSelf(existing().memberId)
+      );
+      allow list: if isAdmin()
+        || (isVerified() && userProfileExists() && userProfile().role in ['society_admin', 'director', 'secretary', 'chairman'] && resource.data.societyId == userProfile().societyId)
+        || (isVerified() && userProfileExists() && userProfile().role == 'branch_manager' && resource.data.branchId == userProfile().branchId)
+        || (isVerified() && userProfileExists() && userProfile().role == 'member' && resource.data.memberId == userProfile().memberId);
+      allow create: if isVerified() && isValidId(loanId) && isValidLoan(incoming())
+        && isGovernanceOf(incoming().societyId)
+        && existsAfter(/databases/$(database)/documents/members/$(incoming().memberId))
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(loanId) && isValidLoan(incoming())
+        && isSocietyAdminOf(existing().societyId)
+        && incoming().societyId == existing().societyId
+        && incoming().memberId == existing().memberId
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['outstandingPrincipal', 'lastInterestDate', 'accruedInterest', 'monthlyPrincipal', 'monthlyInterest', 'emiAmount', 'status', 'updatedAt']);
+      allow delete: if isValidId(loanId) && isAdmin();
+    }
+
+    match /loan_applications/{appId} {
+      allow get: if isValidId(appId) && (
+        isAdmin() ||
+        isGovernanceOf(existing().societyId) ||
+        isBranchManagerOf(existing().branchId) ||
+        isMemberSelf(existing().memberId) ||
+        isMemberSelf(existing().guarantor1Id) ||
+        isMemberSelf(existing().guarantor2Id)
+      );
+      allow list: if isAdmin()
+        || (isVerified() && userProfileExists() && userProfile().role in ['society_admin', 'director', 'secretary', 'chairman'] && resource.data.societyId == userProfile().societyId)
+        || (isVerified() && userProfileExists() && userProfile().role == 'branch_manager' && resource.data.branchId == userProfile().branchId)
+        || (isVerified() && userProfileExists() && userProfile().role == 'member' && (resource.data.memberId == userProfile().memberId || resource.data.guarantor1Id == userProfile().memberId || resource.data.guarantor2Id == userProfile().memberId));
+      allow create: if isVerified() && isValidId(appId) && isValidLoanApplication(incoming())
+        && (isGovernanceOf(incoming().societyId) || isMemberSelf(incoming().memberId))
+        && existsAfter(/databases/$(database)/documents/members/$(incoming().memberId))
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(appId) && isValidLoanApplication(incoming())
+        && incoming().societyId == existing().societyId
+        && incoming().memberId == existing().memberId
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isGovernanceOf(existing().societyId) && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'guarantor1Status', 'guarantor2Status', 'directorStatus', 'directorNote', 'directorBy', 'secretaryStatus', 'secretaryNote', 'secretaryBy', 'meetingDate', 'resolutionNo', 'chairmanStatus', 'chairmanNote', 'chairmanBy', 'disbursedLoanNo', 'updatedAt'])) ||
+          (isMemberSelf(existing().guarantor1Id) && existing().status == 'pending_guarantors' && incoming().diff(existing()).affectedKeys().hasOnly(['guarantor1Status', 'status', 'updatedAt'])) ||
+          (isMemberSelf(existing().guarantor2Id) && existing().status == 'pending_guarantors' && incoming().diff(existing()).affectedKeys().hasOnly(['guarantor2Status', 'status', 'updatedAt']))
+        );
+      allow delete: if isValidId(appId) && isAdmin();
+    }
+
+    match /withdrawal_requests/{reqId} {
+      allow get: if isValidId(reqId) && (
+        isAdmin() ||
+        isGovernanceOf(existing().societyId) ||
+        isBranchManagerOf(existing().branchId) ||
+        isMemberSelf(existing().memberId)
+      );
+      allow list: if isAdmin()
+        || (isVerified() && userProfileExists() && userProfile().role in ['society_admin', 'director', 'secretary', 'chairman'] && resource.data.societyId == userProfile().societyId)
+        || (isVerified() && userProfileExists() && userProfile().role == 'branch_manager' && resource.data.branchId == userProfile().branchId)
+        || (isVerified() && userProfileExists() && userProfile().role == 'member' && resource.data.memberId == userProfile().memberId);
+      allow create: if isVerified() && isValidId(reqId) && isValidWithdrawalRequest(incoming())
+        && (isSocietyAdminOf(incoming().societyId) || isMemberSelf(incoming().memberId))
+        && existsAfter(/databases/$(database)/documents/deposits/$(incoming().depositId))
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(reqId) && isValidWithdrawalRequest(incoming())
+        && isGovernanceOf(existing().societyId)
+        && existing().status == 'pending'
+        && incoming().societyId == existing().societyId
+        && incoming().depositId == existing().depositId
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'processedDate', 'processedBy', 'updatedAt']);
+      allow delete: if isValidId(reqId) && isAdmin();
+    }
+
+    match /member_notifications/{notifId} {
+      allow get: if isValidId(notifId) && (
+        isAdmin() ||
+        isGovernanceOf(existing().societyId) ||
+        isMemberSelf(existing().memberId)
+      );
+      allow list: if isAdmin()
+        || (isVerified() && userProfileExists() && userProfile().role in ['society_admin', 'director', 'secretary', 'chairman'] && resource.data.societyId == userProfile().societyId)
+        || (isVerified() && userProfileExists() && userProfile().role == 'member' && resource.data.memberId == userProfile().memberId);
+      allow create: if isVerified() && isValidId(notifId) && isValidNotification(incoming())
+        && isGovernanceOf(incoming().societyId)
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if isVerified() && isValidId(notifId) && isValidNotification(incoming())
+        && (isMemberSelf(existing().memberId) || isGovernanceOf(existing().societyId))
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['isRead']);
+      allow delete: if isValidId(notifId) && isAdmin();
+    }
+
+    match /recovery_sheets/{sheetId} {
+      allow get: if isValidId(sheetId) && (
+        isAdmin() ||
+        isGovernanceOf(existing().societyId) ||
+        isBranchManagerOf(existing().branchId)
+      );
+      allow list: if isAdmin()
+        || (isVerified() && userProfileExists() && userProfile().role in ['society_admin', 'director', 'secretary', 'chairman'] && resource.data.societyId == userProfile().societyId)
+        || (isVerified() && userProfileExists() && userProfile().role == 'branch_manager' && resource.data.branchId == userProfile().branchId);
+      allow create: if isVerified() && isValidId(sheetId) && isValidRecoverySheet(incoming())
+        && isSocietyAdminOf(incoming().societyId)
+        && existsAfter(/databases/$(database)/documents/branches/$(incoming().branchId))
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(sheetId) && isValidRecoverySheet(incoming())
+        && incoming().societyId == existing().societyId
+        && incoming().branchId == existing().branchId
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['postingDate', 'totalAdjusted', 'totalPosted', 'remittanceRef', 'paymentMode', 'remarks', 'status', 'updatedAt'])) ||
+          (existing().status != 'posted' && isSocietyAdminOf(existing().societyId) && incoming().diff(existing()).affectedKeys().hasOnly(['postingDate', 'totalAdjusted', 'totalPosted', 'remittanceRef', 'paymentMode', 'remarks', 'status', 'updatedAt'])) ||
+          (existing().status in ['sent_to_branch', 'submitted_by_branch'] && isBranchManagerOf(existing().branchId) && incoming().status in ['sent_to_branch', 'submitted_by_branch'] && incoming().diff(existing()).affectedKeys().hasOnly(['totalAdjusted', 'remittanceRef', 'paymentMode', 'remarks', 'status', 'updatedAt']))
+        );
+      allow delete: if isValidId(sheetId) && isAdmin() && existing().status != 'posted';
+
+      match /items/{itemId} {
+        allow get: if isValidId(sheetId) && isValidId(itemId) && (
+          isAdmin() ||
+          isGovernanceOf(existing().societyId) ||
+          isBranchManagerOf(existing().branchId) ||
+          isMemberSelf(existing().memberId)
+        );
+        allow list: if isAdmin()
+          || (isVerified() && userProfileExists() && userProfile().role in ['society_admin', 'director', 'secretary', 'chairman'] && resource.data.societyId == userProfile().societyId)
+          || (isVerified() && userProfileExists() && userProfile().role == 'branch_manager' && resource.data.branchId == userProfile().branchId)
+          || (isVerified() && userProfileExists() && userProfile().role == 'member' && resource.data.memberId == userProfile().memberId);
+        allow create: if isVerified() && isValidId(sheetId) && isValidId(itemId) && isValidRecoveryItem(incoming())
+          && isSocietyAdminOf(incoming().societyId)
+          && incoming().sheetId == sheetId
+          && incoming().ownerId == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isVerified() && isValidId(sheetId) && isValidId(itemId) && isValidRecoveryItem(incoming())
+          && incoming().sheetId == existing().sheetId
+          && incoming().societyId == existing().societyId
+          && incoming().branchId == existing().branchId
+          && incoming().memberId == existing().memberId
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            (isSocietyAdminOf(existing().societyId) && get(/databases/$(database)/documents/recovery_sheets/$(sheetId)).data.status != 'posted' && incoming().diff(existing()).affectedKeys().hasOnly(['actualSubscription', 'actualRd', 'actualLoanPrincipal', 'actualLoanInterest', 'actualOther', 'actualTotal', 'calculatedInterestForPosting', 'daysSinceLastInterest', 'isEdited', 'remark', 'itemStatus', 'updatedAt'])) ||
+            (isBranchManagerOf(existing().branchId) && get(/databases/$(database)/documents/recovery_sheets/$(sheetId)).data.status in ['sent_to_branch', 'submitted_by_branch'] && incoming().itemStatus != 'posted' && incoming().diff(existing()).affectedKeys().hasOnly(['actualSubscription', 'actualRd', 'actualLoanPrincipal', 'actualLoanInterest', 'actualOther', 'actualTotal', 'isEdited', 'remark', 'itemStatus', 'updatedAt'])) ||
+            (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['actualSubscription', 'actualRd', 'actualLoanPrincipal', 'actualLoanInterest', 'actualOther', 'actualTotal', 'calculatedInterestForPosting', 'daysSinceLastInterest', 'isEdited', 'remark', 'itemStatus', 'updatedAt']))
+          );
+        allow delete: if isValidId(sheetId) && isValidId(itemId) && isAdmin();
+      }
+    }
+
+    match /transactions/{txnId} {
+      allow get: if isValidId(txnId) && (
+        isAdmin() ||
+        isGovernanceOf(existing().societyId) ||
+        isBranchManagerOf(existing().branchId) ||
+        isMemberSelf(existing().memberId)
+      );
+      allow list: if isAdmin()
+        || (isVerified() && userProfileExists() && userProfile().role in ['society_admin', 'director', 'secretary', 'chairman'] && resource.data.societyId == userProfile().societyId)
+        || (isVerified() && userProfileExists() && userProfile().role == 'branch_manager' && resource.data.branchId == userProfile().branchId)
+        || (isVerified() && userProfileExists() && userProfile().role == 'member' && resource.data.memberId == userProfile().memberId);
+      allow create: if isVerified() && isValidId(txnId) && isValidTransaction(incoming())
+        && isGovernanceOf(incoming().societyId)
+        && existsAfter(/databases/$(database)/documents/members/$(incoming().memberId))
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+  }
+}

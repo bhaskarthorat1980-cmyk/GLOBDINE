@@ -1,0 +1,6 @@
+{
+  "name": "Globedyne Employee Society",
+  "description": "Multi-society and multi-branch employee cooperative credit society management platform with demand/recovery sheets, date-based interest posting, FD/RD/Loan schemes, and member passbook portal.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
